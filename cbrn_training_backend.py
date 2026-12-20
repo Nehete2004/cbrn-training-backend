@@ -8,10 +8,13 @@ Guided by: Mrs. Bhagyashree Patil
 
 import os
 import json
+import base64
 import sqlite3
 import hashlib
 import hmac
 import secrets
+import urllib.request
+import urllib.error
 from datetime import datetime
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException
@@ -20,12 +23,176 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 # -------------------------------------------------------------
-# Database Setup (Built-in sqlite3 — zero Cython / WDAC blocks!)
-# Preserves exact existing cbrn_training.db schema & records.
+# Database Setup (Permanent Turso Cloud SQLite + Local sqlite3 fallback)
+# Zero Cython / WDAC blocks! Preserves exact existing schema & records.
+# Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN env vars on Render for permanent storage.
 # -------------------------------------------------------------
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cbrn_training.db")
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+
+
+def _normalize_turso_url(raw_url: str) -> str:
+    url = raw_url.strip().rstrip("/")
+    if url.startswith("libsql://"):
+        url = "https://" + url[len("libsql://"):]
+    return url
+
+
+def _turso_encode_arg(val: Any) -> Dict[str, Any]:
+    if val is None:
+        return {"type": "null"}
+    if isinstance(val, bool):
+        return {"type": "integer", "value": str(int(val))}
+    if isinstance(val, int):
+        return {"type": "integer", "value": str(val)}
+    if isinstance(val, float):
+        return {"type": "float", "value": val}
+    if isinstance(val, (bytes, bytearray)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(val)).decode("ascii")}
+    return {"type": "text", "value": str(val)}
+
+
+def _turso_decode_val(cell: Dict[str, Any]) -> Any:
+    ctype = cell.get("type")
+    if ctype == "null":
+        return None
+    if ctype == "integer":
+        return int(cell["value"])
+    if ctype == "float":
+        return float(cell["value"])
+    if ctype == "blob":
+        return base64.b64decode(cell.get("base64", ""))
+    return cell.get("value")
+
+
+class TursoRow:
+    """Drop-in replacement for sqlite3.Row supporting index, key, .keys(), and dict(row)."""
+    def __init__(self, cols: List[str], values: List[Any]):
+        self._cols = cols
+        self._values = values
+        self._map = dict(zip(cols, values))
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return self._map[key]
+
+    def __contains__(self, key):
+        return key in self._map
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def keys(self):
+        return list(self._cols)
+
+    def get(self, key, default=None):
+        return self._map.get(key, default)
+
+
+class TursoCursor:
+    def __init__(self, conn: "TursoConnection"):
+        self._conn = conn
+        self._rows: List[TursoRow] = []
+        self._pos = 0
+        self.lastrowid: Optional[int] = None
+        self.rowcount: int = 0
+
+    def execute(self, sql: str, params=()):
+        res = self._conn._exec_pipeline(sql, list(params) if params is not None else [])
+        cols = [c["name"] for c in res.get("cols", [])]
+        raw_rows = res.get("rows", [])
+        self._rows = [
+            TursoRow(cols, [_turso_decode_val(cell) for cell in row])
+            for row in raw_rows
+        ]
+        self._pos = 0
+        lid = res.get("last_insert_rowid")
+        self.lastrowid = int(lid) if lid is not None else None
+        self.rowcount = int(res.get("affected_row_count", 0))
+        return self
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchall(self):
+        rows = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return rows
+
+
+class TursoConnection:
+    def __init__(self, db_url: str, auth_token: str):
+        self._endpoint = f"{_normalize_turso_url(db_url)}/v2/pipeline"
+        self._token = auth_token
+
+    def _exec_pipeline(self, sql: str, params: List[Any]) -> Dict[str, Any]:
+        stmt: Dict[str, Any] = {"sql": sql}
+        if params:
+            stmt["args"] = [_turso_encode_arg(p) for p in params]
+        payload = json.dumps({
+            "requests": [
+                {"type": "execute", "stmt": stmt},
+                {"type": "close"}
+            ]
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self._endpoint,
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Turso HTTP {e.code}: {err_body}") from e
+
+        results = data.get("results", [])
+        if not results:
+            raise RuntimeError("Turso returned empty pipeline results")
+        first = results[0]
+        if first.get("type") == "error":
+            err = first.get("error", {})
+            raise RuntimeError(f"Turso SQL error: {err.get('message', err)}")
+        return first.get("response", {}).get("result", {})
+
+    def cursor(self) -> TursoCursor:
+        return TursoCursor(self)
+
+    def execute(self, sql: str, params=()) -> TursoCursor:
+        return self.cursor().execute(sql, params)
+
+    def commit(self):
+        # Turso HTTP pipeline auto-commits each executed statement
+        pass
+
+    def close(self):
+        pass
+
+
+USE_TURSO = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
+
+
+def get_db_mode() -> str:
+    return "turso" if USE_TURSO else "sqlite"
+
 
 def get_conn():
+    if USE_TURSO:
+        return TursoConnection(TURSO_DATABASE_URL, TURSO_AUTH_TOKEN)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
@@ -512,6 +679,27 @@ def get_analytics():
         }
     finally:
         conn.close()
+
+
+@app.get("/api/health")
+def health_check():
+    """Lightweight 24x7 keep-alive & DB status endpoint for UptimeRobot / cron-job.org."""
+    db_mode = get_db_mode()
+    db_ok = True
+    try:
+        conn = get_conn()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        db_ok = False
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database": db_mode,
+        "db_connected": db_ok,
+        "timestamp": datetime.utcnow().isoformat() + "Z"
+    }
 
 
 @app.get("/api/control/state")
